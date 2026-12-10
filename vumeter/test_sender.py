@@ -41,7 +41,9 @@ def send(data):
         dropped += 1
 
 
-def print_sketch_diagnostics():
+def print_sketch_output():
+    """The current sketch is silent; this shows output from debug builds and drains
+    the buffer so the board's USB bridge never stalls on a full host buffer."""
     global rxbuf
     try:
         rxbuf += os.read(fd, 4096)
@@ -69,7 +71,7 @@ try:
             v = base * (0.4 + 0.6 * (beat if b < 4 else abs(math.sin(t * (1 + b * .7)))))
             bands.append(clamp(MAX_VALUE * v + random.uniform(-15, 15)))
         send(bytes([0xFF, clamp(l), clamp(r)] + bands))
-        print_sketch_diagnostics()
+        print_sketch_output()
         if time.time() - last_report >= 2:
             last_report = time.time()
             print(f"mac: sent={sent} B, dropped={dropped} frames", flush=True)

@@ -13,6 +13,7 @@ squeezelite (-v)  ──shm──▶  vis2serial (Pi, C, FFT)  ──USB serial�
 |---|---|
 | `vumeter/vumeter.ino` | Arduino sketch: receives levels over serial and draws 12 spectrum bands (or a stereo VU meter) |
 | `vumeter/pi/vis2serial.c` | Pi program: reads samples from squeezelite's shared memory, runs an FFT, sends 12 bands ~30 times/s |
+| `vumeter/pi/flash-arduino.sh` | Flashes a compiled sketch to the board from the Pi, no replugging |
 | `vumeter/test_sender.py` | Synthetic data generator for testing the sketch from a computer (no Pi needed) |
 
 ## Arduino
@@ -52,6 +53,22 @@ playing it sends no data and the Arduino blanks the matrix (only a corner dot bl
 Bar height adapts automatically to the playback volume (AGC). Tunables (band range,
 dynamic range, fall speed) are constants at the top of `vis2serial.c`.
 
+### Updating the sketch remotely
+
+Compile on any machine, copy the `.bin` and run the flasher on the Pi. It needs the
+`arm-linux-gnueabihf` build of bossac 1.9.1-arduino5 from the
+[Arduino package index](https://downloads.arduino.cc/packages/package_index.json)
+saved as `/home/tc/bossac`.
+
+```sh
+arduino-cli compile -b arduino:renesas_uno:unor4wifi --output-dir build vumeter
+scp build/vumeter.ino.bin vumeter/pi/flash-arduino.sh tc@<pcp-host>:/home/tc/
+ssh tc@<pcp-host> ./flash-arduino.sh vumeter.ino.bin
+```
+
+The script stops `vis2serial`, reboots the board into its bootloader (1200-bps
+touch), flashes it, and starts `vis2serial` again.
+
 ### Limitations
 
 - Works only with playback through **squeezelite** (LMS/Lyrion). AirPlay (shairport-sync)
@@ -67,4 +84,5 @@ dynamic range, fall speed) are constants at the top of `vis2serial.c`.
 
 Payload values stop at 253 so the `0xFE`/`0xFF` markers never appear inside a frame.
 
-The sketch reports `rx bytes=… frames=…` diagnostics once per second.
+The sketch never writes back. If the host stops reading, the R4 WiFi USB bridge
+appears to stall in both directions until the board is power-cycled.

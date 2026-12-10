@@ -121,12 +121,15 @@ static void serial_send(const uint8_t *buf, size_t n) {
     close(serial_fd);
     serial_fd = -1;
   }
-  // The sketch prints diagnostics once per second. Drain them so a full host
-  // buffer never backs up into the board.
-  if (serial_fd >= 0) {
-    uint8_t junk[256];
-    while (read(serial_fd, junk, sizeof junk) > 0) {}
-  }
+}
+
+// Called every tick, music or not. The current sketch is silent, but an older or
+// debug sketch that prints would otherwise fill the host buffer during long
+// pauses, which appears to wedge the R4 WiFi USB bridge until a power cycle.
+static void serial_drain(void) {
+  if (serial_fd < 0) return;
+  uint8_t junk[256];
+  while (read(serial_fd, junk, sizeof junk) > 0) {}
 }
 
 static void fft(float *re, float *im, int n) {
@@ -183,6 +186,7 @@ int main(int argc, char **argv) {
 
   for (;;) {
     usleep(1000000 / FPS);
+    serial_drain();
 
     if (!hdr) {
       int fd = open_shm();

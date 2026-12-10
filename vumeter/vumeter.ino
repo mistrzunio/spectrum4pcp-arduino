@@ -6,6 +6,11 @@
 //   mode:  0xFE, m               m = 0 stereo VU, 1 spectrum
 // Payload values are 0..253 and already log-scaled by the sender. 0xFE and 0xFF
 // never occur in a payload, so either one can resynchronise the parser mid-frame.
+//
+// The sketch never writes to Serial. On the R4 WiFi, if the host stops reading
+// (e.g. vis2serial idle while music is stopped), the ESP32 USB bridge appears to
+// stall in both directions until the board is power-cycled. Periodic diagnostics
+// output was removed for that reason.
 
 #include "Arduino_LED_Matrix.h"
 
@@ -26,7 +31,6 @@ Mode mode = MODE_SPECTRUM;
 uint8_t level[2];
 uint8_t bands[NBANDS];
 unsigned long lastData = 0;
-unsigned long statBytes = 0, statFrames = 0, statLast = 0;
 
 // Peak-hold markers, used only in VU mode. The spectrum view had them too, but
 // they were dropped as visual noise on such a small matrix.
@@ -42,7 +46,6 @@ void resetPeaks() {
 }
 
 void handleByte(uint8_t b) {
-  statBytes++;
   if (b == 0xFF) { rxPos = 0; rxMode = false; return; }
   if (b == 0xFE) { rxPos = 0; rxMode = true; return; }
   if (rxPos < 0) return;
@@ -57,7 +60,6 @@ void handleByte(uint8_t b) {
     level[1] = rx[1];
     memcpy(bands, rx + 2, NBANDS);
     lastData = millis();
-    statFrames++;
     rxPos = -1;
   }
 }
@@ -110,12 +112,6 @@ void loop() {
   while (Serial.available()) handleByte(Serial.read());
 
   unsigned long now = millis();
-  // Lets the host tell "nothing arrives" from "frames arrive but don't parse".
-  if (now - statLast >= 1000) {
-    statLast = now;
-    Serial.print("rx bytes="); Serial.print(statBytes);
-    Serial.print(" frames="); Serial.println(statFrames);
-  }
   memset(frame, 0, sizeof(frame));
   if (lastData == 0 || now - lastData > IDLE_MS) {
     resetPeaks();
