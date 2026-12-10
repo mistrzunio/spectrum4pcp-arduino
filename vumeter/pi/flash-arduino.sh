@@ -10,6 +10,12 @@ BIN=${1:?usage: flash-arduino.sh sketch.bin}
 PORT=${PORT:-/dev/ttyACM0}
 BOSSAC=${BOSSAC:-/home/tc/bossac}
 
+# A cron watchdog may restart vis2serial if it isn't running; the hold file tells
+# it to stay away until flashing is over.
+HOLD=/tmp/vis2serial.hold
+touch "$HOLD"
+trap 'rm -f "$HOLD"' EXIT
+
 # bossac needs the port to itself, and the 1200-bps touch below only drops DTR
 # on the last close. (busybox `pkill -x` silently fails to match here; killall works.)
 sudo killall vis2serial 2>/dev/null || true
