@@ -13,6 +13,7 @@ squeezelite (-v)  ──shm──▶  vis2serial (Pi, C, FFT)  ──USB serial�
 |---|---|
 | `vumeter/vumeter.ino` | Arduino sketch: receives levels over serial and draws 12 spectrum bands (or a stereo VU meter) |
 | `vumeter/pi/vis2serial.c` | Pi program: reads samples from squeezelite's shared memory, runs an FFT, sends 12 bands ~30 times/s |
+| `vumeter/pi/watchdog.sh` | Cron job that restarts `vis2serial` if it died |
 | `vumeter/pi/flash-arduino.sh` | Flashes a compiled sketch to the board from the Pi, no replugging |
 | `vumeter/test_sender.py` | Synthetic data generator for testing the sketch from a computer (no Pi needed) |
 
@@ -45,6 +46,9 @@ python3 vumeter/test_sender.py /dev/cu.usbmodemXXXX 20 1   # 20 s, spectrum mode
    ```
 3. Set it to start automatically as a pCP *User command* (`USER_COMMAND_1="/home/tc/vis2serial"`)
    and save the configuration: `pcp bu`.
+4. Optional: restart it automatically if it dies. Copy `vumeter/pi/watchdog.sh` to `/home/tc/`
+   and set it as the pCP custom cron job (*Tweaks → Schedule cronjobs*:
+   `*/5 * * * * /home/tc/watchdog.sh`), which also enables `crond` at boot.
 
 The program attaches to squeezelite and to `/dev/ttyACM0` on its own (another path can be
 given as an argument), and retries every 2 s if the Arduino is unplugged. When nothing is
