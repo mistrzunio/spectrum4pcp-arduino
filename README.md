@@ -73,6 +73,8 @@ touch), flashes it, and starts `vis2serial` again.
 
 - Works only with playback through **squeezelite** (LMS/Lyrion). AirPlay (shairport-sync)
   and Bluetooth bypass squeezelite, so they are not visualized.
+  **TODO:** AirPlay support is designed but not implemented — see
+  [docs/airplay-visualizer.md](docs/airplay-visualizer.md).
 - Shared-memory offsets match 32-bit pCP (armv7); the header layout differs on a 64-bit system.
 
 ## Serial protocol (115200 bps)
