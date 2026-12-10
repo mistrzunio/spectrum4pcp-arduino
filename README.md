@@ -1,0 +1,70 @@
+# spectrum4pcp-arduino
+
+A spectrum analyzer for [piCorePlayer](https://www.picoreplayer.org/), shown on the
+12×8 LED matrix of an **Arduino UNO R4 WiFi** connected to the Raspberry Pi over USB.
+
+```
+squeezelite (-v)  ──shm──▶  vis2serial (Pi, C, FFT)  ──USB serial──▶  vumeter.ino (UNO R4 WiFi)
+```
+
+## Contents
+
+| Path | Description |
+|---|---|
+| `vumeter/vumeter.ino` | Arduino sketch: receives levels over serial and draws 12 spectrum bands (or a stereo VU meter) |
+| `vumeter/pi/vis2serial.c` | Pi program: reads samples from squeezelite's shared memory, runs an FFT, sends 12 bands ~30 times/s |
+| `vumeter/test_sender.py` | Synthetic data generator for testing the sketch from a computer (no Pi needed) |
+
+## Arduino
+
+Requires `arduino-cli` with the `arduino:renesas_uno` core:
+
+```sh
+arduino-cli core install arduino:renesas_uno
+arduino-cli compile -b arduino:renesas_uno:unor4wifi vumeter
+arduino-cli upload  -b arduino:renesas_uno:unor4wifi -p /dev/cu.usbmodemXXXX vumeter
+```
+
+Test without the Pi (from macOS/Linux):
+
+```sh
+python3 vumeter/test_sender.py /dev/cu.usbmodemXXXX 20 1   # 20 s, spectrum mode
+```
+
+> If uploading fails with `No device found`, update the USB bridge (ESP32-S3) firmware
+> using the tool from [arduino/uno-r4-wifi-usb-bridge](https://github.com/arduino/uno-r4-wifi-usb-bridge/releases).
+
+## piCorePlayer
+
+1. Enable the squeezelite visualizer in pCP (`VISUALISER="yes"` in `pcp.cfg`, or in the web UI:
+   *Squeezelite Settings → Visualiser support*) and restart squeezelite.
+2. Build the program on the Pi (requires the `compiletc` extension):
+   ```sh
+   gcc -O2 -o /home/tc/vis2serial vis2serial.c -lm
+   ```
+3. Set it to start automatically as a pCP *User command* (`USER_COMMAND_1="/home/tc/vis2serial"`)
+   and save the configuration: `pcp bu`.
+
+The program attaches to squeezelite and to `/dev/ttyACM0` on its own (another path can be
+given as an argument), and retries every 2 s if the Arduino is unplugged. When nothing is
+playing it sends no data and the Arduino blanks the matrix (only a corner dot blinks).
+
+Bar height adapts automatically to the playback volume (AGC). Tunables (band range,
+dynamic range, fall speed) are constants at the top of `vis2serial.c`.
+
+### Limitations
+
+- Works only with playback through **squeezelite** (LMS/Lyrion). AirPlay (shairport-sync)
+  and Bluetooth bypass squeezelite, so they are not visualized.
+- Shared-memory offsets match 32-bit pCP (armv7); the header layout differs on a 64-bit system.
+
+## Serial protocol (115200 bps)
+
+| Frame | Bytes |
+|---|---|
+| Data | `0xFF`, L, R, b0…b11 — values 0…253 |
+| Mode | `0xFE`, `0` = stereo VU / `1` = spectrum (default) |
+
+Payload values stop at 253 so the `0xFE`/`0xFF` markers never appear inside a frame.
+
+The sketch reports `rx bytes=… frames=…` diagnostics once per second.

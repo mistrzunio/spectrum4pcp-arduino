@@ -1,0 +1,5 @@
+build/
+# board flash dumps - may contain WiFi/cloud credentials
+backup/
+.DS_Store
+__pycache__/
