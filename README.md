@@ -50,8 +50,10 @@ python3 vumeter/test_sender.py /dev/cu.usbmodemXXXX 20 1   # 20 s, spectrum mode
    and set it as the pCP custom cron job (*Tweaks → Schedule cronjobs*:
    `*/5 * * * * /home/tc/watchdog.sh`), which also enables `crond` at boot.
 
-The program attaches to squeezelite and to `/dev/ttyACM0` on its own (another path can be
-given as an argument), and retries every 2 s if the Arduino is unplugged. When nothing is
+The program attaches to squeezelite and finds the board by its USB id (`2341:1002`), since a
+replugged board may come back as `ttyACM1` instead of `ttyACM0`; a fixed path can be given as
+an argument instead. It notices an unplug even while idle and retries every 2 s until the
+board is back. When nothing is
 playing it sends no data and the Arduino blanks the matrix (only a corner dot blinks).
 
 Bar height adapts automatically to the playback volume (AGC). Tunables (band range,
