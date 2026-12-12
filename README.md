@@ -75,10 +75,33 @@ ssh tc@<pcp-host> ./flash-arduino.sh vumeter.ino.bin
 The script stops `vis2serial`, reboots the board into its bootloader (1200-bps
 touch), flashes it, and starts `vis2serial` again.
 
+### AirPlay
+
+pCP's own AirPlay receiver, shairport-sync, plays straight to the DAC and bypasses
+squeezelite, so nothing would be visualized. Instead, receive AirPlay in LMS/Lyrion
+with the **ShairTunes2W** plugin: it makes every LMS player an AirPlay target and streams
+the audio through squeezelite like any other source, so the existing visualizer export
+just works. No extra code, and nothing of ours in the audio path.
+
+1. LMS → *Settings → Manage Plugins*: install **ShairTunes2W** (by philippe44, listed in
+   the default plugin repository) and restart LMS.
+2. pCP → *Shairport-sync*: set it to **No**, otherwise the player shows up twice in the
+   AirPlay list.
+3. On the iPhone/Mac, pick the player name from the AirPlay menu.
+
+Trade-offs vs shairport-sync: AirPlay 1 only (same as pCP's `ap1` mode, no AirPlay 2
+multi-room or Siri), extra latency from LMS/squeezelite buffering, and AirPlay depends
+on LMS being up. To undo, re-enable shairport-sync in pCP and uninstall the plugin.
+
+Alternative considered: tapping shairport-sync's ALSA output with an ALSA `meter` PCM and
+a custom scope plugin. It works without LMS, but puts our code inside the audio process
+and needs a boot-time guard so a broken plugin can't stop playback — more risk for the
+same result.
+
 ### Limitations
 
-- Works only with playback through **squeezelite** (LMS/Lyrion). AirPlay (shairport-sync)
-  and Bluetooth bypass squeezelite, so they are not visualized.
+- Visualizes playback through **squeezelite** only (LMS/Lyrion, including AirPlay via
+  ShairTunes2W). Bluetooth and shairport-sync bypass squeezelite.
 - Shared-memory offsets match 32-bit pCP (armv7); the header layout differs on a 64-bit system.
 
 ## Serial protocol (115200 bps)
