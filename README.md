@@ -56,8 +56,10 @@ an argument instead. It notices an unplug even while idle and retries every 2 s 
 board is back. When nothing is
 playing it sends no data and the Arduino blanks the matrix (only a corner dot blinks).
 
-Bar height adapts automatically to the playback volume (AGC). Tunables (band range,
-dynamic range, fall speed) are constants at the top of `vis2serial.c`.
+Bar height adapts automatically to the playback volume (AGC): the top row is the loudest
+level of the last 5 s, so only peaks reach it and quieter passages visibly drop until the
+window catches up. Tunables (AGC window, band range, dynamic range, fall speed) are
+constants at the top of `vis2serial.c`.
 
 ### Updating the sketch remotely
 
