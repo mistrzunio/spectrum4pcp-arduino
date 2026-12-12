@@ -19,10 +19,12 @@ squeezelite (-v)  ──shm──▶  vis2serial (Pi, C, FFT)  ──USB serial�
 
 ## Arduino
 
-Requires `arduino-cli` with the `arduino:renesas_uno` core:
+Requires `arduino-cli` with the `arduino:renesas_uno` core and the ArduinoGraphics library
+(used only for its 5×7 font):
 
 ```sh
 arduino-cli core install arduino:renesas_uno
+arduino-cli lib install ArduinoGraphics
 arduino-cli compile -b arduino:renesas_uno:unor4wifi vumeter
 arduino-cli upload  -b arduino:renesas_uno:unor4wifi -p /dev/cu.usbmodemXXXX vumeter
 ```
@@ -55,6 +57,26 @@ replugged board may come back as `ttyACM1` instead of `ttyACM0`; a fixed path ca
 an argument instead. It notices an unplug even while idle and retries every 2 s until the
 board is back. When nothing is
 playing it sends no data and the Arduino blanks the matrix (only a corner dot blinks).
+
+### Track titles
+
+After 5 s of each new track the matrix scrolls "Artist - Title" once, then returns to the
+spectrum. `vis2serial` gets the titles from LMS's CLI on `localhost:9090` (enabled by
+default), so they work for local files, streaming services, radio and AirPlay via
+ShairTunes2W. If LMS is unreachable the spectrum keeps running without titles. Options:
+
+| Option | Default | Meaning |
+|---|---|---|
+| `-r N` | `1` | passes per track, `0` turns titles off |
+| `-d N` | `5` | seconds of spectrum before the title |
+| `-s N` | `37` | scroll speed in pixels per second |
+| `-t TEXT` | | scroll `TEXT` at start-up (after the delay), for testing |
+
+e.g. `USER_COMMAND_1="/home/tc/vis2serial -r 1 -s 45"`. Text is shown in ISO-8859-1 (the
+font's character set) plus the Polish letters, drawn by the sketch; other characters are
+folded to ASCII or shown as `?`.
+
+### Volume scaling
 
 Bar height adapts automatically to the playback volume (AGC): the top row is the loudest
 level of the last 5 s, so only peaks reach it and quieter passages visibly drop until the
@@ -112,8 +134,11 @@ same result.
 |---|---|
 | Data | `0xFF`, L, R, b0…b11 — values 0…253 |
 | Mode | `0xFE`, `0` = stereo VU / `1` = spectrum (default) |
+| Text | `0xFE`, `2`, repeats, speed (px/s), length (1…160), text bytes |
 
-Payload values stop at 253 so the `0xFE`/`0xFF` markers never appear inside a frame.
+Payload values stop at 253 so the `0xFE`/`0xFF` markers never appear inside a frame. Text
+bytes are ISO-8859-1, except that `0x80`…`0x8F` carry the Polish letters
+`ĄĆĘŁŃŚŹŻąćęłńśźż` and the sender never emits `0xFE` (þ is folded to `t`).
 
 The sketch never writes back. If the host stops reading, the R4 WiFi USB bridge
 appears to stall in both directions until the board is power-cycled.
