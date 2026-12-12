@@ -3,11 +3,18 @@
 // in pCP: VISUALISER="yes").
 //
 // Build on the Pi:  gcc -O2 -o vis2serial vis2serial.c -lm
-// Usage:            vis2serial [/dev/ttyACMx]   (default: find the board by USB id)
+// Usage:            vis2serial [-r repeats] [-s px_per_s] [-d delay_s] [-t text] [/dev/ttyACMx]
+//   -r  how many times the artist/title scrolls after each track change
+//       (default 1, 0 = off)
+//   -s  scroll speed in pixels per second (default 37)
+//   -d  seconds of spectrum before the title scrolls (default 5)
+//   -t  scroll this text (UTF-8) once the board is open, after the delay (for testing)
+//   The serial port defaults to the board found by USB id.
 //
 // Written in C rather than Python because pCP ships Python without numpy; this
 // keeps it a single dependency-free binary.
 
+#include <arpa/inet.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -16,7 +23,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <netinet/in.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
@@ -116,6 +125,9 @@ static int find_board(char *out, size_t n) {
 }
 
 // squeezelite names the segment after the player MAC, e.g. squeezelite-b8:27:eb:..
+// That MAC is also the player id LMS uses, so it is kept for the LMS client.
+static char player_id[64];
+
 static int open_shm(void) {
   DIR *d = opendir("/dev/shm");
   if (!d) return -1;
@@ -124,6 +136,7 @@ static int open_shm(void) {
   while ((e = readdir(d)))
     if (strncmp(e->d_name, "squeezelite-", 12) == 0) {
       snprintf(path, sizeof path, "/dev/shm/%s", e->d_name);
+      snprintf(player_id, sizeof player_id, "%s", e->d_name + 12);
       break;
     }
   closedir(d);
@@ -195,6 +208,213 @@ static void serial_drain(void) {
   }
 }
 
+// Text frames are sent only while the port is open, i.e. while music plays;
+// a track title that arrives with the board unplugged is simply not shown.
+#define TEXT_MAX 160          // must match TEXT_MAX in vumeter.ino
+
+static int scroll_repeats = 1;
+// Chosen by the user: 1.5x the ~25 px/s first proposed as a comfortable
+// reading speed. A 35-character "Artist - Title" (~210 px) takes ~6 s per pass.
+static int scroll_speed = 37;
+static int scroll_delay = 5;
+
+static void serial_send_text(const char *text) {
+  if (serial_fd < 0 || scroll_repeats == 0) return;
+  size_t len = strlen(text);
+  if (len == 0) return;
+  if (len > TEXT_MAX) len = TEXT_MAX;
+  uint8_t msg[5 + TEXT_MAX] = {0xFE, 2, (uint8_t)scroll_repeats, (uint8_t)scroll_speed,
+                               (uint8_t)len};
+  memcpy(msg + 5, text, len);
+  ssize_t w = write(serial_fd, msg, 5 + len);
+  if (w < 0 && errno != EAGAIN) serial_close("write", errno);
+}
+
+// The title waits scroll_delay seconds so each track opens with the spectrum.
+// A track change during the wait replaces the pending title, so skipping
+// quickly through a playlist shows only the track that stays.
+static char delayed_text[520];          // serial_send_text truncates to TEXT_MAX
+static time_t delayed_at;
+
+static void queue_text(const char *text) {
+  snprintf(delayed_text, sizeof delayed_text, "%s", text);
+  delayed_at = time(NULL) + scroll_delay;
+}
+
+static void send_due_text(void) {
+  if (!delayed_text[0] || time(NULL) < delayed_at) return;
+  serial_send_text(delayed_text);
+  delayed_text[0] = 0;
+}
+
+// --- Track titles from LMS ---------------------------------------------------
+// LMS's CLI (port 9090) pushes "<player> playlist newsong ..." on every track
+// change, including AirPlay via ShairTunes2W and title changes on radio streams.
+// Everything here is non-blocking and optional: with LMS down the spectrum
+// keeps running and the client retries every LMS_RETRY_S seconds.
+
+#define LMS_PORT 9090
+#define LMS_RETRY_S 5
+
+static int lms_fd = -1;
+static char lms_buf[4096];
+static size_t lms_len;
+static char pending_artist[256];
+
+static int hexval(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+
+static void url_decode(const char *in, char *out, size_t n) {
+  size_t o = 0;
+  while (*in && o + 1 < n) {
+    int hi, lo;
+    if (in[0] == '%' && (hi = hexval(in[1])) >= 0 && (lo = hexval(in[2])) >= 0) {
+      out[o++] = (char)(hi * 16 + lo);
+      in += 3;
+    } else {
+      out[o++] = *in++;
+    }
+  }
+  out[o] = 0;
+}
+
+// Text goes to the board as ISO-8859-1, which the sketch's font covers, plus
+// bytes 0x80..0x8F for the 16 Polish letters (ISO-8859-2 only) that the sketch
+// draws itself. Anything else is folded to a close ASCII character or '?'.
+static const uint32_t POLISH[16] = {          // order must match PL_GLYPHS in vumeter.ino
+  0x104, 0x106, 0x118, 0x141, 0x143, 0x15A, 0x179, 0x17B,   // ĄĆĘŁŃŚŹŻ
+  0x105, 0x107, 0x119, 0x142, 0x144, 0x15B, 0x17A, 0x17C,   // ąćęłńśźż
+};
+static const struct { uint32_t cp; char ascii; } FOLD[] = {
+  {0xFE, 't'},                                // thorn: 0xFE is the protocol marker
+  {0xFF, 'y'},                                // not in the font
+  {0x2013, '-'}, {0x2014, '-'}, {0x2018, '\''}, {0x2019, '\''}, {0x201C, '"'}, {0x201D, '"'},
+};
+
+static uint8_t to_matrix_byte(uint32_t cp) {
+  for (size_t i = 0; i < sizeof FOLD / sizeof FOLD[0]; i++)
+    if (FOLD[i].cp == cp) return (uint8_t)FOLD[i].ascii;
+  if ((cp >= 0x20 && cp <= 0x7E) || (cp >= 0xA0 && cp <= 0xFD)) return (uint8_t)cp;
+  for (int i = 0; i < 16; i++)
+    if (POLISH[i] == cp) return (uint8_t)(0x80 + i);
+  return '?';
+}
+
+static void utf8_to_matrix(const char *in, char *out, size_t n) {
+  const unsigned char *p = (const unsigned char *)in;
+  size_t o = 0;
+  while (*p && o + 1 < n) {
+    uint32_t cp;
+    int extra;
+    if (*p < 0x80) { cp = *p; extra = 0; }
+    else if ((*p & 0xE0) == 0xC0) { cp = *p & 0x1F; extra = 1; }
+    else if ((*p & 0xF0) == 0xE0) { cp = *p & 0x0F; extra = 2; }
+    else if ((*p & 0xF8) == 0xF0) { cp = *p & 0x07; extra = 3; }
+    else { p++; continue; }                     // stray continuation byte
+    p++;
+    for (; extra > 0 && (*p & 0xC0) == 0x80; extra--) cp = (cp << 6) | (*p++ & 0x3F);
+    if (extra > 0) continue;                    // truncated sequence
+    if (cp < 0x20) continue;                    // control characters
+    out[o++] = (char)to_matrix_byte(cp);
+  }
+  out[o] = 0;
+}
+
+static void lms_close(void) {
+  close(lms_fd);
+  lms_fd = -1;
+  lms_len = 0;
+}
+
+static void lms_send(const char *cmd) {
+  if (write(lms_fd, cmd, strlen(cmd)) < 0 && errno != EAGAIN) lms_close();
+}
+
+// A blocking connect is fine: to localhost it either succeeds or is refused at once.
+static void lms_connect(void) {
+  int fd = socket(AF_INET, SOCK_STREAM, 0);
+  if (fd < 0) return;
+  struct sockaddr_in a = {0};
+  a.sin_family = AF_INET;
+  a.sin_port = htons(LMS_PORT);
+  a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  if (connect(fd, (struct sockaddr *)&a, sizeof a) < 0) { close(fd); return; }
+  fcntl(fd, F_SETFL, O_NONBLOCK);
+  lms_fd = fd;
+  lms_send("subscribe playlist\n");
+  fprintf(stderr, "vis2serial: connected to LMS CLI\n");
+}
+
+// Lines are "<player> <cmd> <args...>", every token URL-encoded. On newsong we
+// ask for artist and title; LMS answers in order, so the title reply completes
+// the text.
+static void lms_handle_line(char *line) {
+  char *tok[3] = {0}, *save = NULL;
+  int ntok = 0;
+  for (char *t = strtok_r(line, " ", &save); t && ntok < 3; t = strtok_r(NULL, " ", &save))
+    tok[ntok++] = t;
+  if (ntok < 2) return;
+  char id[64];
+  url_decode(tok[0], id, sizeof id);
+  if (strcmp(id, player_id) != 0) return;
+
+  const char *arg = ntok > 2 && strcmp(tok[2], "?") != 0 ? tok[2] : "";
+  if (strcmp(tok[1], "playlist") == 0 && strcmp(arg, "newsong") == 0) {
+    char cmd[200];
+    snprintf(cmd, sizeof cmd, "%s artist ?\n%s title ?\n", tok[0], tok[0]);
+    lms_send(cmd);
+  } else if (strcmp(tok[1], "artist") == 0) {
+    char raw[512];
+    url_decode(arg, raw, sizeof raw);
+    utf8_to_matrix(raw, pending_artist, sizeof pending_artist);
+  } else if (strcmp(tok[1], "title") == 0) {
+    char raw[512], title[256];
+    char text[sizeof pending_artist + sizeof title + 3];   // serial_send_text truncates
+    url_decode(arg, raw, sizeof raw);
+    utf8_to_matrix(raw, title, sizeof title);
+    if (pending_artist[0] && title[0])
+      snprintf(text, sizeof text, "%s - %s", pending_artist, title);
+    else
+      snprintf(text, sizeof text, "%s", title[0] ? title : pending_artist);
+    pending_artist[0] = 0;
+    queue_text(text);
+  }
+}
+
+static void lms_poll(void) {
+  if (scroll_repeats == 0 || !player_id[0]) return;
+  if (lms_fd < 0) {
+    static time_t last_try;
+    time_t now = time(NULL);
+    if (now - last_try < LMS_RETRY_S) return;
+    last_try = now;
+    lms_connect();
+    if (lms_fd < 0) return;
+  }
+  for (;;) {
+    ssize_t r = read(lms_fd, lms_buf + lms_len, sizeof lms_buf - 1 - lms_len);
+    if (r == 0 || (r < 0 && errno != EAGAIN && errno != EINTR)) { lms_close(); return; }
+    if (r < 0) return;
+    lms_len += r;
+    lms_buf[lms_len] = 0;
+    char *start = lms_buf, *nl;
+    while ((nl = strchr(start, '\n'))) {
+      *nl = 0;
+      if (nl > start && nl[-1] == '\r') nl[-1] = 0;
+      lms_handle_line(start);
+      if (lms_fd < 0) return;
+      start = nl + 1;
+    }
+    lms_len -= start - lms_buf;
+    memmove(lms_buf, start, lms_len);
+    if (lms_len == sizeof lms_buf - 1) lms_len = 0;   // over-long line: drop it
+  }
+}
+
 static void fft(float *re, float *im, int n) {
   for (int i = 1, j = 0; i < n; i++) {
     int bit = n >> 1;
@@ -249,7 +469,26 @@ static uint8_t to_byte(double db, double ceiling) {
 }
 
 int main(int argc, char **argv) {
-  if (argc > 1) serial_arg = argv[1];
+  const char *test_text = NULL;
+  int opt;
+  while ((opt = getopt(argc, argv, "r:s:d:t:")) != -1) {
+    switch (opt) {
+      case 'r': scroll_repeats = atoi(optarg); break;
+      case 's': scroll_speed = atoi(optarg); break;
+      case 'd': scroll_delay = atoi(optarg); break;
+      case 't': test_text = optarg; break;
+      default:
+        fprintf(stderr, "usage: %s [-r repeats] [-s px_per_s] [-d delay_s] [-t text] [/dev/ttyACMx]\n", argv[0]);
+        return 2;
+    }
+  }
+  // Both go out as single protocol bytes, which must stay below the 0xFE marker.
+  if (scroll_repeats < 0) scroll_repeats = 0;
+  if (scroll_repeats > 20) scroll_repeats = 20;
+  if (scroll_speed < 1) scroll_speed = 1;
+  if (scroll_speed > 200) scroll_speed = 200;
+  if (scroll_delay < 0) scroll_delay = 0;
+  if (optind < argc) serial_arg = argv[optind];
 
   static float hann[FFT_N], re[FFT_N], im[FFT_N];
   for (int i = 0; i < FFT_N; i++)
@@ -276,6 +515,15 @@ int main(int argc, char **argv) {
       buf = (const int16_t *)((const uint8_t *)m + HEADER_SIZE);
       fprintf(stderr, "vis2serial: attached to squeezelite\n");
     }
+
+    lms_poll();
+    if (test_text) {
+      char text[TEXT_MAX + 1];
+      utf8_to_matrix(test_text, text, sizeof text);
+      queue_text(text);
+      test_text = NULL;
+    }
+    send_due_text();
 
     // Sending nothing lets the sketch fall back to its idle screen.
     if (!(hdr->running & 0xff) || time(NULL) - (time_t)hdr->updated > STALE_SECONDS)
