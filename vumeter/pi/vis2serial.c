@@ -33,11 +33,18 @@
 #define F_LO 40.0
 #define F_HI 16000.0
 
-// Starting points, not yet tuned on real music. DB_RANGE spreads ~5 dB per LED
-// over the 8 rows. AGC_FALL lets the ceiling recover from a 20 dB quieter
-// passage in about 7 s.
+// DB_RANGE spreads ~5 dB per LED over the 8 rows; a starting point, not yet
+// tuned on real music.
 #define DB_RANGE 42.0
-#define AGC_FALL 3.0
+
+// The AGC ceiling is the loudest level of the last AGC_WINDOW_S seconds of
+// playback. Only peaks reach the top row, and a quieter passage visibly drops
+// for that long before the display re-adapts to it. The previous design (jump to
+// the current loudest band, decay 3 dB/s) re-caught the ceiling on nearly every
+// beat, so the loudest band always sat at the top and loudness changes vanished.
+// Longer windows show more of a track's dynamics; shorter ones adapt faster.
+#define AGC_WINDOW_S 5
+#define AGC_FRAMES (AGC_WINDOW_S * FPS)
 
 // Per-frame multiplier on falling bars: half-life ~3 frames (~100 ms at 30 fps).
 #define RELEASE 0.80
@@ -217,6 +224,23 @@ static void fft(float *re, float *im, int n) {
   }
 }
 
+// Sliding-window maximum over the last AGC_FRAMES values. A linear scan of 150
+// doubles per frame is cheaper than maintaining a monotonic deque here.
+struct rolling_max {
+  double v[AGC_FRAMES];
+  int next, count;
+};
+
+static double rolling_max_push(struct rolling_max *r, double x) {
+  r->v[r->next] = x;
+  r->next = (r->next + 1) % AGC_FRAMES;
+  if (r->count < AGC_FRAMES) r->count++;
+  double m = r->v[0];
+  for (int i = 1; i < r->count; i++)
+    if (r->v[i] > m) m = r->v[i];
+  return m;
+}
+
 static uint8_t to_byte(double db, double ceiling) {
   double v = (db - (ceiling - DB_RANGE)) / DB_RANGE;
   if (v < 0) v = 0;
@@ -233,12 +257,10 @@ int main(int argc, char **argv) {
 
   const struct vis_hdr *hdr = NULL;
   const int16_t *buf = NULL;
-  // AGC ceilings in dB. The ceiling tracks the loudest recent value, so bar
-  // height follows the music, not the volume knob (squeezelite exports samples
-  // after software volume).
-  double band_ceiling = -20, level_ceiling = -20;
+  // The window counts played frames only (paused/stale ticks `continue` below),
+  // so after a pause the ceiling resumes from the music before it.
+  static struct rolling_max band_peak, level_peak;
   double shown[NBANDS] = {0};
-  const double dt = 1.0 / FPS;
 
   for (;;) {
     usleep(1000000 / FPS);
@@ -293,9 +315,8 @@ int main(int argc, char **argv) {
     double dbL = 10 * log10(sumL / FFT_N + 1e-12);
     double dbR = 10 * log10(sumR / FFT_N + 1e-12);
 
-    band_ceiling = max_db > band_ceiling ? max_db : band_ceiling - AGC_FALL * dt;
-    double lvl = dbL > dbR ? dbL : dbR;
-    level_ceiling = lvl > level_ceiling ? lvl : level_ceiling - AGC_FALL * dt;
+    double band_ceiling = rolling_max_push(&band_peak, max_db);
+    double level_ceiling = rolling_max_push(&level_peak, dbL > dbR ? dbL : dbR);
 
     uint8_t frame[3 + NBANDS];
     frame[0] = 0xFF;
