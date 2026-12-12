@@ -3,7 +3,7 @@
 // in pCP: VISUALISER="yes").
 //
 // Build on the Pi:  gcc -O2 -o vis2serial vis2serial.c -lm
-// Usage:            vis2serial [/dev/ttyACM0]
+// Usage:            vis2serial [/dev/ttyACMx]   (default: find the board by USB id)
 //
 // Written in C rather than Python because pCP ships Python without numpy; this
 // keeps it a single dependency-free binary.
@@ -66,8 +66,47 @@ struct vis_hdr {
 };
 #define HEADER_SIZE sizeof(struct vis_hdr)
 
-static const char *serial_path = "/dev/ttyACM0";
+// The board is looked up by USB id on every (re)open rather than by a fixed
+// device name: after an unplug the kernel hands out the next free ttyACM number,
+// so a replugged board can come back as ttyACM1.
+#define BOARD_VID "2341"
+#define BOARD_PID "1002"   // UNO R4 WiFi
+
+static const char *serial_arg = NULL;
+static char serial_path[300];   // "/dev/" + d_name (up to 255) must fit
 static int serial_fd = -1;
+
+static int read_sysfs(const char *path, char *buf, size_t n) {
+  FILE *f = fopen(path, "r");
+  if (!f) return -1;
+  int ok = fgets(buf, n, f) != NULL;
+  fclose(f);
+  if (!ok) return -1;
+  buf[strcspn(buf, "\n")] = 0;
+  return 0;
+}
+
+static int find_board(char *out, size_t n) {
+  DIR *d = opendir("/sys/class/tty");
+  if (!d) return -1;
+  struct dirent *e;
+  int found = -1;
+  while (found < 0 && (e = readdir(d))) {
+    if (strncmp(e->d_name, "ttyACM", 6) != 0) continue;
+    char p[300], vid[8], pid[8];
+    // device/ is the USB interface; idVendor/idProduct live on its parent device.
+    snprintf(p, sizeof p, "/sys/class/tty/%s/device/../idVendor", e->d_name);
+    if (read_sysfs(p, vid, sizeof vid) < 0) continue;
+    snprintf(p, sizeof p, "/sys/class/tty/%s/device/../idProduct", e->d_name);
+    if (read_sysfs(p, pid, sizeof pid) < 0) continue;
+    if (strcmp(vid, BOARD_VID) == 0 && strcmp(pid, BOARD_PID) == 0) {
+      snprintf(out, n, "/dev/%s", e->d_name);
+      found = 0;
+    }
+  }
+  closedir(d);
+  return found;
+}
 
 // squeezelite names the segment after the player MAC, e.g. squeezelite-b8:27:eb:..
 static int open_shm(void) {
@@ -88,6 +127,10 @@ static int open_shm(void) {
 // reading (seen on macOS: the process hung in the kernel and could not be killed).
 // HUPCL is cleared so closing the port never drops DTR, which resets many boards.
 static void serial_open(void) {
+  if (serial_arg)
+    snprintf(serial_path, sizeof serial_path, "%s", serial_arg);
+  else if (find_board(serial_path, sizeof serial_path) < 0)
+    return;
   serial_fd = open(serial_path, O_RDWR | O_NOCTTY | O_NONBLOCK);
   if (serial_fd < 0) return;
   struct termios t;
@@ -99,6 +142,16 @@ static void serial_open(void) {
   cfsetospeed(&t, B115200);
   tcsetattr(serial_fd, TCSANOW, &t);
   fprintf(stderr, "vis2serial: opened %s\n", serial_path);
+}
+
+static void serial_close(const char *op, int err) {
+  fprintf(stderr, "vis2serial: %s on %s failed (%s), closing port\n",
+          op, serial_path, err ? strerror(err) : "hangup");
+  // close() on a tty waits for pending output to drain; after an unplug it
+  // never would.
+  tcflush(serial_fd, TCOFLUSH);
+  close(serial_fd);
+  serial_fd = -1;
 }
 
 // Frames are disposable: on EAGAIN the frame is dropped rather than queued, since
@@ -113,23 +166,26 @@ static void serial_send(const uint8_t *buf, size_t n) {
     if (serial_fd < 0) return;
   }
   ssize_t w = write(serial_fd, buf, n);
-  if (w < 0 && errno != EAGAIN) {
-    fprintf(stderr, "vis2serial: write error (%s), closing port\n", strerror(errno));
-    // close() on a tty waits for pending output to drain; after an unplug it
-    // never would.
-    tcflush(serial_fd, TCOFLUSH);
-    close(serial_fd);
-    serial_fd = -1;
-  }
+  if (w < 0 && errno != EAGAIN) serial_close("write", errno);
 }
 
-// Called every tick, music or not. The current sketch is silent, but an older or
-// debug sketch that prints would otherwise fill the host buffer during long
-// pauses, which appears to wedge the R4 WiFi USB bridge until a power cycle.
+// Called every tick, music or not, for two reasons:
+// - An older or debug sketch that prints would otherwise fill the host buffer
+//   during long pauses, which appears to wedge the R4 WiFi USB bridge until a
+//   power cycle.
+// - It is the only way to notice an unplug while nothing is being written: a
+//   hung-up tty reads as EOF (0) or EIO. Holding the dead fd open keeps its
+//   ttyACM number taken, so the replugged board would get a different name.
 static void serial_drain(void) {
   if (serial_fd < 0) return;
   uint8_t junk[256];
-  while (read(serial_fd, junk, sizeof junk) > 0) {}
+  for (;;) {
+    ssize_t r = read(serial_fd, junk, sizeof junk);
+    if (r > 0) continue;
+    if (r == 0) serial_close("read", 0);
+    else if (errno != EAGAIN && errno != EINTR) serial_close("read", errno);
+    return;
+  }
 }
 
 static void fft(float *re, float *im, int n) {
@@ -169,7 +225,7 @@ static uint8_t to_byte(double db, double ceiling) {
 }
 
 int main(int argc, char **argv) {
-  if (argc > 1) serial_path = argv[1];
+  if (argc > 1) serial_arg = argv[1];
 
   static float hann[FFT_N], re[FFT_N], im[FFT_N];
   for (int i = 0; i < FFT_N; i++)

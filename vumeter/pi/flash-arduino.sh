@@ -7,8 +7,18 @@
 # package index (pCP has no arduino-cli and may have no internet to fetch it).
 set -e
 BIN=${1:?usage: flash-arduino.sh sketch.bin}
-PORT=${PORT:-/dev/ttyACM0}
 BOSSAC=${BOSSAC:-/home/tc/bossac}
+
+# Same lookup as vis2serial: by USB id, because a replugged board may not come
+# back as ttyACM0.
+find_board() {
+  for t in /sys/class/tty/ttyACM*; do
+    [ "$(cat "$t/device/../idVendor" 2>/dev/null):$(cat "$t/device/../idProduct" 2>/dev/null)" = "2341:1002" ] \
+      && { echo "/dev/${t##*/}"; return; }
+  done
+}
+PORT=${PORT:-$(find_board)}
+[ -n "$PORT" ] || { echo "UNO R4 WiFi (2341:1002) not found" >&2; exit 1; }
 
 # A cron watchdog may restart vis2serial if it isn't running; the hold file tells
 # it to stay away until flashing is over.
